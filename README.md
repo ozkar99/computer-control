@@ -1,14 +1,54 @@
 # computer-control
 
-Cross-platform Rust library and MCP (Model Context Protocol) server for multi-monitor desktop automation: mouse & keyboard control (`enigo`) plus bandwidth-aware screen, monitor, region, and application window screenshots (`xcap`).
+Cross-platform Rust library, CLI tool (`computer-control`), and MCP server (`computer-control-mcp`) for multi-monitor desktop automation: mouse & keyboard control (`enigo`) plus bandwidth-aware screen, monitor, region, and application window screenshots (`xcap`).
 
 ## Features
 
 - **Multi-monitor aware**: enumerates monitors (primary first), queries virtual desktop bounds (including negative origins and mixed-DPI layouts), and supports global, monitor-local, window-local, and downscaled-screenshot coordinate spaces.
 - **Bandwidth-conscious screenshots**: capture the entire virtual desktop, primary monitor, a specific monitor, a specific application window, or an arbitrary desktop region, with JPEG/WebP/PNG encoding, quality control, and aspect-ratio-preserving downscaling.
-- **Zero-math screenshot clicking**: every `screenshot` call records `source_bounds` and output dimensions so subsequent `click`, `move_mouse`, and `drag` calls can pass `space: "last_screenshot"` with raw image pixel coordinates.
+- **Zero-math screenshot clicking**: every `screenshot` call records `source_bounds` and output dimensions so subsequent `click`, `move_mouse`, and `drag` calls can target raw image pixel coordinates (`--space last-screenshot` in the CLI, `space: "last_screenshot"` in MCP).
 - **Full input control**: absolute/relative mouse moves, single/multi clicks, smooth drags, discrete/smooth scrolling, Unicode typing, named keys, and safe modifier hotkeys.
 - **Window management**: list/filter open windows with app names, titles, bounds, monitor, and focus state, and bring windows to the foreground.
+
+## CLI (`computer-control`)
+
+Install or build the standalone CLI (no MCP server or Tokio runtime required if built with `--no-default-features --features cli`):
+
+```sh
+cargo build --release --bin computer-control
+# or install from GitHub:
+cargo install --git https://github.com/ozkar99/computer-control --bin computer-control
+```
+
+Every command supports `--json` for structured machine-readable output:
+
+```sh
+# Inspect screens, windows, and cursor
+computer-control monitors
+computer-control windows --filter Firefox
+computer-control cursor --json
+
+# Bandwidth-aware screenshots (JPEG q=75, max-width=1280 by default)
+computer-control screenshot -o primary.jpg
+computer-control screenshot --desktop -o all-monitors.jpg
+computer-control screenshot --monitor 131073 -o side.jpg
+computer-control screenshot --app Firefox -o firefox.jpg
+computer-control screenshot --region 3640,0,400,300 -o seam.png --full
+
+# Click directly on pixels from the last screenshot
+computer-control click 412 205 --space last-screenshot
+
+# Move, click, drag, scroll, type, and hotkeys (negative coords supported directly)
+computer-control move 3840 -574
+computer-control click 500 300 --monitor 131073 --count 2
+computer-control drag 100 100 400 300
+computer-control scroll --dy 5
+computer-control focus --app Firefox
+computer-control type "hello world" --app Firefox
+computer-control key enter
+computer-control hotkey ctrl+shift+p
+computer-control wait 500
+```
 
 ## Library usage
 

@@ -50,6 +50,10 @@ computer-control hotkey ctrl+shift+p
 computer-control wait 500
 ```
 
+## Agent Skill
+
+A portable, vendor-neutral Agent Skill is included at [`skills/computer-control/SKILL.md`](skills/computer-control/SKILL.md) so any skill-compatible coding agent can use the `computer-control` CLI out of the box.
+
 ## Library usage
 
 ```rust

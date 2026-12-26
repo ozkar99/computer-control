@@ -1,0 +1,8 @@
+# Copy this file to `.cargo/config.toml` (gitignored) to develop against local
+# sibling checkouts of `enigo` and `xcap` without pushing first.
+
+[patch."https://github.com/ozkar99/enigo"]
+enigo = { path = "../enigo" }
+
+[patch."https://github.com/ozkar99/xcap"]
+xcap = { path = "../xcap" }

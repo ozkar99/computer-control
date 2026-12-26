@@ -134,9 +134,15 @@ pub fn focus_window(window_id: u32) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::c_void;
+        use std::mem::size_of;
         use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_MENU,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
         };
 
         let hwnd = HWND(window_id as usize as *mut c_void);
@@ -148,8 +154,84 @@ pub fn focus_window(window_id: u32) -> Result<()> {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+
+            if GetForegroundWindow() == hwnd {
+                return Ok(());
+            }
+
+            // Fast path: try directly first.
+            let _ = BringWindowToTop(hwnd);
+            if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+                return Ok(());
+            }
+
+            // Background processes are normally blocked from stealing focus.
+            // Attach to the current foreground window's input queue while
+            // switching focus, then detach cleanly.
+            let fg_hwnd = GetForegroundWindow();
+            let fg_thread = if fg_hwnd.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg_hwnd, None)
+            };
+            let cur_thread = GetCurrentThreadId();
+            let target_thread = GetWindowThreadProcessId(hwnd, None);
+
+            let attached_fg = fg_thread != 0
+                && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, true).as_bool();
+            let attached_target = target_thread != 0
+                && target_thread != cur_thread
+                && target_thread != fg_thread
+                && AttachThreadInput(cur_thread, target_thread, true).as_bool();
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_thread, target_thread, false);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_thread, fg_thread, false);
+            }
+
+            if GetForegroundWindow() == hwnd {
+                return Ok(());
+            }
+
+            // Fallback: a brief Alt tap satisfies Windows' foreground lock
+            // check when the foreground app is a fullscreen window.
+            let alt_inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            ..Default::default()
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(&alt_inputs, size_of::<INPUT>() as i32);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err(Error::Platform(format!(
+                "could not bring window {window_id} to foreground (the current foreground app may be elevated or locking focus)"
+            )));
         }
         Ok(())
     }

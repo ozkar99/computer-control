@@ -52,7 +52,78 @@ computer-control type "hello world" --app Firefox
 computer-control key enter
 computer-control hotkey ctrl+shift+p
 computer-control wait 500
+
+# Run a queued focus-and-restore burst (ignores physical keyboard/mouse with a 2s safety auto-release)
+computer-control --json batch --file steps.json
 ```
+
+## Example Walkthrough: Controlling Apple Music on Monitor 2 While Gaming
+
+Here is a real end-to-end walkthrough of switching tracks in Apple Music (on a secondary portrait monitor at `x=3863, y=-551`) while a fullscreen game stays active on Monitor 1—using zero-focus window screenshots plus `batch` (2s-capped physical input isolation + automatic focus and cursor restore).
+
+### 1. Capture the target window (no focus change)
+
+```sh
+computer-control --json screenshot --app "Apple Music" -q 75 -o docs/images/apple-music-1-before.jpg
+```
+
+This captures just the `Apple Music` window (`1280×635`, `71 KB` JPEG) without bringing it to the foreground and records `source_bounds` so subsequent clicks can use raw screenshot pixel coordinates (`space: "last_screenshot"`).
+
+![Step 1 — Starting state in Apple Music before searching](docs/images/apple-music-1-before.jpg)
+
+### 2. Queue the search burst (`batch` with input isolation + focus restore)
+
+Using the Search box coordinates `(110, 62)` from Step 1, queue the focus, click, select-all, type `"PUP"`, and `Enter` into a single atomic burst (`batch_search_pup.json`):
+
+```json
+[
+  {"op": "focus", "app": "Apple Music"},
+  {"op": "wait", "ms": 200},
+  {"op": "click", "x": 110, "y": 62, "space": "last_screenshot"},
+  {"op": "wait", "ms": 150},
+  {"op": "hotkey", "keys": ["ctrl", "a"]},
+  {"op": "wait", "ms": 60},
+  {"op": "type", "text": "PUP"},
+  {"op": "wait", "ms": 120},
+  {"op": "key", "key": "enter"},
+  {"op": "wait", "ms": 200}
+]
+```
+
+```sh
+computer-control --json batch --file batch_search_pup.json
+# -> { "steps_executed": 10, "elapsed_ms": 851, "input_isolated": true, "blocked_mouse_events": 1871, ... }
+
+computer-control --json screenshot --window 552470172 -q 75 -o docs/images/apple-music-2-search-pup.jpg
+```
+
+During the `851 ms` burst, physical key-downs and mouse movements are temporarily swallowed (while physical key-ups still pass through so held keys never stick, and an OS safety timer guarantees auto-release after 2 seconds), then cursor position and foreground focus are immediately restored.
+
+![Step 2 — Intermediary search results for PUP in Apple Music](docs/images/apple-music-2-search-pup.jpg)
+
+### 3. Open the artist page and press Play in a second burst
+
+From the search screenshot, the **PUP** artist card sits at `(434, 205)` and the artist hero **Play** button sits at `(772, 518)`:
+
+```json
+[
+  {"op": "focus", "window_id": 552470172},
+  {"op": "wait", "ms": 200},
+  {"op": "click", "x": 434, "y": 205, "space": "last_screenshot"},
+  {"op": "wait", "ms": 950},
+  {"op": "click", "x": 772, "y": 518, "space": "last_screenshot"},
+  {"op": "wait", "ms": 200}
+]
+```
+
+```sh
+computer-control --json batch --file batch_play_pup.json
+# -> { "steps_executed": 6, "elapsed_ms": 1454, "restored_window_id": 1549929844, "restored_cursor": [1920, 1080], "input_isolated": true, ... }
+
+computer-control --json screenshot --window 552470172 -q 75 -o docs/images/apple-music-3-pup-playing.jpg
+```
+
+![Step 3 — PUP artist page open with Bare Hands loaded in Apple Music](docs/images/apple-music-3-pup-playing.jpg)
 
 ## Agent Skill
 

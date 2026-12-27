@@ -1190,8 +1190,9 @@ fn run(cli: Cli) -> Result<()> {
                 buf
             };
 
-            let parsed_steps: Vec<BatchStep> = serde_json::from_str(&raw_json)
-                .map_err(|e| Error::InvalidArgument(format!("invalid batch JSON: {e}")))?;
+            let parsed_steps: Vec<BatchStep> =
+                serde_json::from_str(raw_json.trim_start_matches('\u{feff}'))
+                    .map_err(|e| Error::InvalidArgument(format!("invalid batch JSON: {e}")))?;
             let last_shot = load_last_screenshot()
                 .ok()
                 .map(|s| (s.source_bounds, s.image_width, s.image_height));

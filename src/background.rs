@@ -26,6 +26,8 @@ pub struct BackgroundInputResult {
     pub client_y: Option<i32>,
     /// Delivery mechanism identifier (e.g. `"win32:post_message"`).
     pub mechanism: String,
+    /// True if the system foreground window remained unchanged across this call.
+    pub focus_preserved: bool,
 }
 
 /// Posts a background `WM_MOUSEMOVE` to `window_id` at `(x, y)` in `space`
@@ -218,12 +220,13 @@ mod win_bg {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-        EnumChildWindows, GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetWindowRect,
-        GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, PostMessageW, WHEEL_DELTA,
-        WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+        EnumChildWindows, GUITHREADINFO, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+        GetGUIThreadInfo, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild,
+        IsWindow, IsWindowVisible, PostMessageW, SetWindowLongPtrW, WHEEL_DELTA, WM_CHAR,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
+        WM_XBUTTONUP, WS_EX_NOACTIVATE, XBUTTON1, XBUTTON2,
     };
     use windows::core::BOOL;
 
@@ -231,12 +234,55 @@ mod win_bg {
     use crate::{Error, KeyDirection, MouseButton, Result};
 
     const MECHANISM: &str = "win32:post_message";
-    const WA_ACTIVE: usize = 1;
     const MK_LBUTTON: u16 = 0x0001;
     const MK_RBUTTON: u16 = 0x0002;
     const MK_MBUTTON: u16 = 0x0010;
     const MK_XBUTTON1: u16 = 0x0020;
     const MK_XBUTTON2: u16 = 0x0040;
+
+    /// Temporarily sets `WS_EX_NOACTIVATE` on a background target window so
+    /// posted mouse/keyboard messages cannot activate it or steal focus from
+    /// the user's active window/game, restoring the original style on drop.
+    struct NoActivateGuard {
+        hwnd: HWND,
+        original_ex_style: Option<isize>,
+    }
+
+    impl NoActivateGuard {
+        fn acquire(hwnd: HWND, current_fg: HWND) -> Self {
+            if hwnd == current_fg {
+                return Self {
+                    hwnd,
+                    original_ex_style: None,
+                };
+            }
+            let prev = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            let flag = WS_EX_NOACTIVATE.0 as isize;
+            if prev != 0 && (prev & flag) == 0 {
+                let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, prev | flag) };
+                Self {
+                    hwnd,
+                    original_ex_style: Some(prev),
+                }
+            } else {
+                Self {
+                    hwnd,
+                    original_ex_style: None,
+                }
+            }
+        }
+    }
+
+    impl Drop for NoActivateGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.original_ex_style.take() {
+                // Brief settle so the target window's message loop drains
+                // posted input while WS_EX_NOACTIVATE is still in effect.
+                thread::sleep(Duration::from_millis(25));
+                let _ = unsafe { SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, prev) };
+            }
+        }
+    }
 
     struct DpiGuard {
         previous: Option<DPI_AWARENESS_CONTEXT>,
@@ -342,7 +388,7 @@ mod win_bg {
             "Chrome_RenderWidgetHostHWND" => 100,
             "RichEditD2DPT" | "RICHEDIT50W" | "RichEdit20W" | "Edit" => 95,
             "Scintilla" | "MozillaWindowClass" => 90,
-            "Windows.UI.Input.InputSite.WindowClass" => 80,
+            "InputSiteWindowClass" | "Windows.UI.Input.InputSite.WindowClass" => 85,
             _ => 0,
         }
     }
@@ -367,9 +413,9 @@ mod win_bg {
             }
         }
 
-        // 2. Otherwise search visible child windows for known editable/render
-        //    surface classes (Notepad RichEdit/Edit, Chromium RenderWidgetHost,
-        //    Firefox, Scintilla, WinUI InputSite).
+        // 2. Otherwise search child windows for known editable/render surface
+        //    classes (Notepad RichEdit/Edit, Chromium RenderWidgetHost, Firefox,
+        //    Scintilla, WinUI 3 hidden InputSiteWindowClass).
         struct SearchState {
             best_hwnd: Option<HWND>,
             best_score: u8,
@@ -377,8 +423,11 @@ mod win_bg {
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
-            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                let score = child_input_priority(&class_name(hwnd));
+            let class = class_name(hwnd);
+            let is_winui_input_site = class == "InputSiteWindowClass"
+                || class == "Windows.UI.Input.InputSite.WindowClass";
+            if is_winui_input_site || unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                let score = child_input_priority(&class);
                 if score > state.best_score {
                     state.best_score = score;
                     state.best_hwnd = Some(hwnd);
@@ -444,15 +493,18 @@ mod win_bg {
 
     pub(super) fn move_mouse(window_id: u32, gx: i32, gy: i32) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
         let (target, pt) = resolve_mouse_target(top_hwnd, gx, gy)?;
         post(target, WM_MOUSEMOVE, WPARAM(0), make_lparam(pt.x, pt.y))?;
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: Some(pt.x),
             client_y: Some(pt.y),
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
@@ -465,14 +517,13 @@ mod win_bg {
         count: u8,
     ) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
+        let _no_activate = NoActivateGuard::acquire(top_hwnd, fg_before);
         let (target, pt) = resolve_mouse_target(top_hwnd, gx, gy)?;
         let lparam = make_lparam(pt.x, pt.y);
         let (down_msg, up_msg, dbl_msg, down_wparam, up_wparam) = mouse_messages(button);
 
-        // Notify the window's WndProc it is active without stealing OS focus,
-        // and update hover coordinates before the button event.
-        let _ = post(top_hwnd, WM_ACTIVATE, WPARAM(WA_ACTIVE), LPARAM(0));
         post(target, WM_MOUSEMOVE, WPARAM(0), lparam)?;
 
         match direction {
@@ -496,12 +547,14 @@ mod win_bg {
             }
         }
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: Some(pt.x),
             client_y: Some(pt.y),
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
@@ -513,12 +566,13 @@ mod win_bg {
         steps: u32,
     ) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
+        let _no_activate = NoActivateGuard::acquire(top_hwnd, fg_before);
         let steps = steps.clamp(1, 200);
         let (target, start_pt) = resolve_mouse_target(top_hwnd, from.0, from.1)?;
         let (down_msg, up_msg, _, down_wparam, up_wparam) = mouse_messages(button);
 
-        let _ = post(top_hwnd, WM_ACTIVATE, WPARAM(WA_ACTIVE), LPARAM(0));
         post(
             target,
             WM_MOUSEMOVE,
@@ -547,12 +601,14 @@ mod win_bg {
 
         post(target, up_msg, up_wparam, make_lparam(end_pt.x, end_pt.y))?;
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: Some(end_pt.x),
             client_y: Some(end_pt.y),
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
@@ -563,6 +619,7 @@ mod win_bg {
         delta_y: i32,
     ) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
 
         let (gx, gy) = match global_pos {
@@ -605,12 +662,14 @@ mod win_bg {
             )?;
         }
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: Some(client_pt.x),
             client_y: Some(client_pt.y),
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
@@ -706,7 +765,9 @@ mod win_bg {
 
     pub(super) fn type_text(window_id: u32, text: &str) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
+        let _no_activate = NoActivateGuard::acquire(top_hwnd, fg_before);
         let target = resolve_keyboard_target(top_hwnd);
 
         for ch in text.chars() {
@@ -760,12 +821,14 @@ mod win_bg {
             }
         }
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: None,
             client_y: None,
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
@@ -775,7 +838,9 @@ mod win_bg {
         direction: KeyDirection,
     ) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
+        let _no_activate = NoActivateGuard::acquire(top_hwnd, fg_before);
         let target = resolve_keyboard_target(top_hwnd);
         let (vk, ext, ch_opt) = key_to_vk(parsed)?;
 
@@ -830,18 +895,22 @@ mod win_bg {
             }
         }
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: None,
             client_y: None,
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 
     pub(super) fn hotkey(window_id: u32, keys: &[Key]) -> Result<BackgroundInputResult> {
         let _dpi = DpiGuard::per_monitor();
+        let fg_before = unsafe { GetForegroundWindow() };
         let top_hwnd = validate_hwnd(window_id)?;
+        let _no_activate = NoActivateGuard::acquire(top_hwnd, fg_before);
         let target = resolve_keyboard_target(top_hwnd);
 
         let mapped: Vec<(u16, bool)> = keys
@@ -888,12 +957,14 @@ mod win_bg {
             )?;
         }
 
+        let focus_preserved = unsafe { GetForegroundWindow() } == fg_before;
         Ok(BackgroundInputResult {
             window_id,
             target_hwnd: target.0 as usize as u64,
             client_x: None,
             client_y: None,
             mechanism: MECHANISM.into(),
+            focus_preserved,
         })
     }
 }

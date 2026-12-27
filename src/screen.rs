@@ -129,6 +129,27 @@ pub fn find_window(query: &str) -> Result<WindowInfo> {
         .ok_or_else(|| Error::WindowNotFound(format!("no window matching '{trimmed}'")))
 }
 
+/// Returns the currently focused foreground window ID, if any.
+pub fn foreground_window() -> Result<Option<u32>> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(hwnd.0 as usize as u32))
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let windows = list_windows(false, None)?;
+        Ok(windows.into_iter().find(|w| w.is_focused).map(|w| w.id))
+    }
+}
+
 /// Brings a window to the foreground (restoring it first if minimized).
 pub fn focus_window(window_id: u32) -> Result<()> {
     #[cfg(target_os = "windows")]

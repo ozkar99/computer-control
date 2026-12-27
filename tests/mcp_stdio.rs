@@ -98,6 +98,7 @@ fn mcp_stdio_end_to_end_discovery_and_screenshot() {
         "press_key",
         "hotkey",
         "wait",
+        "batch",
     ] {
         assert!(
             names.contains(&expected),

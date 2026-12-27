@@ -10,8 +10,9 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CaptureTarget, CoordSpace, ImageFormat, InputController, KeyDirection, MouseButton, Rect,
-    ScreenshotOptions, background, screen,
+    BatchOptions, BatchStep, CaptureTarget, CoordSpace, Desktop, ImageFormat, InputController,
+    KeyDirection, MouseButton, Rect, ScreenshotOptions, background, isolate::DEFAULT_ISOLATION_MS,
+    screen,
 };
 
 const MAX_WAIT_MS: u64 = 30_000;
@@ -361,6 +362,27 @@ struct HotkeyParams {
 struct WaitParams {
     /// Duration to wait in milliseconds (clamped to 30000 ms).
     ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct BatchParams {
+    /// Queued actions to execute in one atomic burst (focus, move, click, drag, scroll, type, key, hotkey, wait).
+    steps: Vec<BatchStep>,
+    /// Restore the previously focused window after the burst completes (default: true).
+    #[serde(default = "default_true")]
+    restore_focus: bool,
+    /// Restore the previous cursor position after the burst completes (default: true).
+    #[serde(default = "default_true")]
+    restore_cursor: bool,
+    /// Ignore physical keyboard & mouse input during the burst so user input doesn't bleed into the target app; auto-releases after max_isolation_ms (default: true).
+    #[serde(default = "default_true")]
+    isolate_input: bool,
+    /// Hard safety timeout in milliseconds before physical input isolation auto-releases (default: 2000 ms, max: 5000 ms).
+    max_isolation_ms: Option<u64>,
 }
 
 #[tool_router]
@@ -947,6 +969,36 @@ impl ComputerControlServer {
         let ms = params.ms.min(MAX_WAIT_MS);
         tokio::time::sleep(Duration::from_millis(ms)).await;
         json_result(&serde_json::json!({ "waited_ms": ms }))
+    }
+
+    #[tool(
+        description = "Execute a queued batch of actions (focus, click, type, key, hotkey, scroll, drag, wait) in one fast atomic burst while temporarily ignoring physical keyboard/mouse input (auto-releases after 2s safety timeout) and restoring the previous foreground window and cursor position."
+    )]
+    async fn batch(
+        &self,
+        Parameters(params): Parameters<BatchParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let last_screenshot = Arc::clone(&self.last_screenshot);
+        let report = tokio::task::spawn_blocking(move || {
+            let last_shot = last_screenshot
+                .lock()
+                .map_err(poison_err)?
+                .map(|s| (s.source_bounds, s.image_width, s.image_height));
+            let options = BatchOptions {
+                restore_focus: params.restore_focus,
+                restore_cursor: params.restore_cursor,
+                isolate_input: params.isolate_input,
+                max_isolation_ms: params.max_isolation_ms.unwrap_or(DEFAULT_ISOLATION_MS),
+            };
+            let mut desktop = Desktop::new().map_err(to_mcp_err)?;
+            desktop
+                .run_batch(&params.steps, options, last_shot)
+                .map_err(to_mcp_err)
+        })
+        .await
+        .map_err(join_err)??;
+
+        json_result(&report)
     }
 }
 

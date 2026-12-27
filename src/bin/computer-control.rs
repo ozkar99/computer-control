@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
@@ -6,8 +7,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use computer_control::{
-    CaptureTarget, CoordSpace, Desktop, Error, ImageFormat, KeyDirection, MouseButton, Rect,
-    Result, ScreenshotOptions, background, resolve_coords, screen,
+    BatchOptions, BatchStep, CaptureTarget, CoordSpace, Desktop, Error, ImageFormat, KeyDirection,
+    MouseButton, Rect, Result, ScreenshotOptions, background, isolate::DEFAULT_ISOLATION_MS,
+    resolve_coords, screen,
 };
 use serde::{Deserialize, Serialize};
 
@@ -365,6 +367,33 @@ enum Command {
     Wait {
         /// Duration in milliseconds
         ms: u64,
+    },
+
+    /// Run a queued JSON batch of actions in one atomic burst while ignoring physical keyboard/mouse input (auto-releases after 2s) and restoring focus + cursor
+    Batch {
+        /// JSON array of steps (e.g. `[{"op":"focus","app":"Apple Music"},{"op":"click","x":110,"y":62,"space":"last_screenshot"},{"op":"type","text":"PUP"},{"op":"key","key":"enter"}]`)
+        #[arg(short, long, conflicts_with = "file")]
+        steps: Option<String>,
+
+        /// Path to a JSON file containing the steps array (use `-` to read from stdin)
+        #[arg(short, long, conflicts_with = "steps")]
+        file: Option<PathBuf>,
+
+        /// Do not restore the previous foreground window after the burst
+        #[arg(long)]
+        no_restore_focus: bool,
+
+        /// Do not restore the previous cursor position after the burst
+        #[arg(long)]
+        no_restore_cursor: bool,
+
+        /// Do not isolate (ignore) physical keyboard & mouse input during the burst
+        #[arg(long)]
+        no_isolate: bool,
+
+        /// Safety timeout in ms before physical input isolation auto-releases (default: 2000 ms, max: 5000 ms)
+        #[arg(long, default_value_t = DEFAULT_ISOLATION_MS)]
+        max_isolate_ms: u64,
     },
 }
 
@@ -1130,6 +1159,64 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Waited {clamped} ms");
             }
         }
+
+        Command::Batch {
+            steps,
+            file,
+            no_restore_focus,
+            no_restore_cursor,
+            no_isolate,
+            max_isolate_ms,
+        } => {
+            let raw_json = if let Some(inline) = steps {
+                inline
+            } else if let Some(path) = file {
+                if path == Path::new("-") {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| Error::Platform(format!("failed to read stdin: {e}")))?;
+                    buf
+                } else {
+                    fs::read_to_string(&path).map_err(|e| {
+                        Error::InvalidArgument(format!("failed to read {}: {e}", path.display()))
+                    })?
+                }
+            } else {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| Error::Platform(format!("failed to read stdin: {e}")))?;
+                buf
+            };
+
+            let parsed_steps: Vec<BatchStep> = serde_json::from_str(&raw_json)
+                .map_err(|e| Error::InvalidArgument(format!("invalid batch JSON: {e}")))?;
+            let last_shot = load_last_screenshot()
+                .ok()
+                .map(|s| (s.source_bounds, s.image_width, s.image_height));
+            let options = BatchOptions {
+                restore_focus: !no_restore_focus,
+                restore_cursor: !no_restore_cursor,
+                isolate_input: !no_isolate,
+                max_isolation_ms: max_isolate_ms,
+            };
+
+            let mut desktop = Desktop::new()?;
+            let report = desktop.run_batch(&parsed_steps, options, last_shot)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Executed {} step(s) in {} ms (restored_window={:?}, blocked_keys={}, blocked_mouse={})",
+                    report.steps_executed,
+                    report.elapsed_ms,
+                    report.restored_window_id,
+                    report.blocked_key_events,
+                    report.blocked_mouse_events
+                );
+            }
+        }
     }
 
     Ok(())
@@ -1198,6 +1285,29 @@ mod tests {
                 assert_eq!(text, "hello");
                 assert_eq!(app.as_deref(), Some("Notepad"));
                 assert!(background);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let batch_cli = Cli::try_parse_from([
+            "computer-control",
+            "batch",
+            "--steps",
+            r#"[{"op":"wait","ms":10}]"#,
+        ])
+        .expect("batch command should parse");
+        match batch_cli.command {
+            Command::Batch {
+                no_restore_focus,
+                no_restore_cursor,
+                no_isolate,
+                max_isolate_ms,
+                ..
+            } => {
+                assert!(!no_restore_focus);
+                assert!(!no_restore_cursor);
+                assert!(!no_isolate);
+                assert_eq!(max_isolate_ms, DEFAULT_ISOLATION_MS);
             }
             other => panic!("unexpected command: {other:?}"),
         }

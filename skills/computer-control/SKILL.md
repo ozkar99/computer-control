@@ -86,9 +86,21 @@ stealing foreground focus:
 - `computer-control hotkey ctrl+c [--window <id> | --app "<query>"] [--background]`
   or `computer-control hotkey ctrl shift p`
 - `computer-control wait <ms>` — pause up to `30000` ms while UI settles.
+- `computer-control batch --steps '<JSON>' [--file <path|->] [--no-restore-focus] [--no-restore-cursor] [--no-isolate] [--max-isolate-ms 2000]` —
+  queue multiple steps (`focus`, `move`, `click`, `drag`, `scroll`, `type`,
+  `key`, `hotkey`, `wait`) into one fast atomic burst while temporarily
+  ignoring physical keyboard/mouse input (auto-releases after 2 seconds safety
+  timeout) and automatically restoring the previous foreground window and
+  cursor position.
 
 ## Pitfalls & Best Practices
 
+- **Queued focus-and-restore burst (`batch`):** When an app (like WinUI 3 /
+  Apple Music) requires real focus, observe first with `screenshot --app` (no
+  focus steal), then run all clicks/typing/keys in one `computer-control batch`
+  call. Physical keyboard/mouse input is isolated during the burst (with a 2s
+  hard safety auto-release) so user keystrokes never bleed into the target app,
+  and focus + cursor are immediately returned to the user's previous window.
 - **Background window input (`--background` / `--bg`):** Use `--background` when
   the user is actively using their mouse/keyboard (e.g. gaming) and you want to
   click, scroll, or type into another window without moving the real cursor or

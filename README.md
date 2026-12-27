@@ -9,6 +9,7 @@ Cross-platform Rust library, CLI tool (`computer-control`), and MCP server (`com
 - **Zero-math screenshot clicking**: every `screenshot` call records `source_bounds` and output dimensions so subsequent `click`, `move_mouse`, and `drag` calls can target raw image pixel coordinates (`--space last-screenshot` in the CLI, `space: "last_screenshot"` in MCP).
 - **Full input control**: absolute/relative mouse moves, single/multi clicks, smooth drags, discrete/smooth scrolling, Unicode typing, named keys, and safe modifier hotkeys.
 - **Background window input (Windows)**: pass `--background` (`--bg`) in the CLI or `background: true` in MCP to post mouse and keyboard messages (`PostMessageW`) directly to a target window without moving the physical cursor or stealing foreground focus.
+- **Isolated focus-and-restore bursts (`batch`)**: queue `focus` → `click` → `type` → `key` steps into one atomic burst that temporarily ignores physical keyboard/mouse input (auto-releasing after 2 seconds as a hard safety cap, while letting key-ups pass through so keys never stick) and immediately restores the previous foreground window and cursor position.
 - **Window management**: list/filter open windows with app names, titles, bounds, monitor, and focus state, and bring windows to the foreground.
 
 ## CLI (`computer-control`)
@@ -145,4 +146,5 @@ Configure in any MCP client (Antigravity, Claude Desktop, Cursor, etc.):
 | `type_text` | Type Unicode text (optionally focusing a window first) |
 | `press_key` | Click/press/release a named key (`enter`, `tab`, `f5`, `ctrl`, `a`, etc.) |
 | `hotkey` | Execute key combinations such as `["ctrl", "c"]` or `["ctrl", "shift", "p"]` |
+| `batch` | Run queued steps in one atomic burst with 2s-capped physical input isolation and focus/cursor restore |
 | `wait` | Pause for `ms` milliseconds |

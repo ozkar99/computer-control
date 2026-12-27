@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CaptureTarget, CoordSpace, ImageFormat, InputController, KeyDirection, MouseButton, Rect,
-    ScreenshotOptions, screen,
+    ScreenshotOptions, background, screen,
 };
 
 const MAX_WAIT_MS: u64 = 30_000;
@@ -21,6 +21,7 @@ struct LastScreenshot {
     source_bounds: Rect,
     image_width: u32,
     image_height: u32,
+    window_id: Option<u32>,
 }
 
 /// MCP server exposing multi-monitor desktop observation and input control.
@@ -89,6 +90,28 @@ impl ComputerControlServer {
                 None,
             )),
         }
+    }
+
+    fn resolve_background_window_id(
+        &self,
+        window_id: Option<u32>,
+        app_query: Option<&str>,
+    ) -> Result<u32, McpError> {
+        if let Some(id) = window_id {
+            return Ok(id);
+        }
+        if let Some(query) = app_query {
+            return Ok(screen::find_window(query).map_err(to_mcp_err)?.id);
+        }
+        if let Some(last) = *self.last_screenshot.lock().map_err(poison_err)?
+            && let Some(id) = last.window_id
+        {
+            return Ok(id);
+        }
+        Err(McpError::invalid_params(
+            "background=true requires window_id, app_query, or a preceding target='window' screenshot",
+            None,
+        ))
     }
 }
 
@@ -214,10 +237,13 @@ struct MoveMouseParams {
     space: Option<String>,
     /// Monitor ID when space="monitor".
     monitor_id: Option<u32>,
-    /// Window ID when space="window".
+    /// Window ID when space="window" or background=true.
     window_id: Option<u32>,
-    /// App/title query when space="window".
+    /// App/title query when space="window" or background=true.
     app_query: Option<String>,
+    /// Post directly to target window without moving the real cursor or stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -230,9 +256,9 @@ struct ClickParams {
     space: Option<String>,
     /// Monitor ID when space="monitor".
     monitor_id: Option<u32>,
-    /// Window ID when space="window".
+    /// Window ID when space="window" or background=true.
     window_id: Option<u32>,
-    /// App/title query when space="window".
+    /// App/title query when space="window" or background=true.
     app_query: Option<String>,
     /// Mouse button: "left" (default), "right", "middle", "back", or "forward".
     button: Option<String>,
@@ -240,6 +266,9 @@ struct ClickParams {
     action: Option<String>,
     /// Number of clicks when action="click" (e.g. 2 for double-click, default: 1).
     count: Option<u8>,
+    /// Post directly to target window without moving the real cursor or stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -257,6 +286,9 @@ struct DragParams {
     button: Option<String>,
     /// Number of interpolation steps (default: 15).
     steps: Option<u32>,
+    /// Post directly to target window without moving the real cursor or stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -279,16 +311,22 @@ struct ScrollParams {
     monitor_id: Option<u32>,
     window_id: Option<u32>,
     app_query: Option<String>,
+    /// Post directly to target window without moving the real cursor or stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct TypeTextParams {
     /// Text string to type (supports Unicode).
     text: String,
-    /// Optional window ID to focus before typing.
+    /// Target window ID (focuses window unless background=true).
     window_id: Option<u32>,
-    /// Optional app/title substring to focus before typing.
+    /// Target app/title substring (focuses window unless background=true).
     app_query: Option<String>,
+    /// Post text directly to target window without stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -297,12 +335,26 @@ struct PressKeyParams {
     key: String,
     /// Direction: "click" (default), "press", or "release".
     direction: Option<String>,
+    /// Optional target window ID (focuses window unless background=true).
+    window_id: Option<u32>,
+    /// Optional target app/title substring (focuses window unless background=true).
+    app_query: Option<String>,
+    /// Post key directly to target window without stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HotkeyParams {
     /// Sequence of keys where preceding keys are held while the last key is clicked (e.g. ["ctrl", "c"] or ["ctrl", "shift", "p"]).
     keys: Vec<String>,
+    /// Optional target window ID (focuses window unless background=true).
+    window_id: Option<u32>,
+    /// Optional target app/title substring (focuses window unless background=true).
+    app_query: Option<String>,
+    /// Post hotkey directly to target window without stealing focus (Windows, default: false).
+    #[serde(default)]
+    background: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -421,10 +473,15 @@ impl ComputerControlServer {
             };
 
             let shot = screen::capture(target, &options).map_err(to_mcp_err)?;
+            let captured_window_id = match target {
+                CaptureTarget::Window { id } => Some(id),
+                _ => None,
+            };
             *last_screenshot.lock().map_err(poison_err)? = Some(LastScreenshot {
                 source_bounds: shot.source_bounds,
                 image_width: shot.width,
                 image_height: shot.height,
+                window_id: captured_window_id,
             });
             let cursor = input
                 .lock()
@@ -510,21 +567,41 @@ impl ComputerControlServer {
     }
 
     #[tool(
-        description = "Move the mouse cursor. Supports global coordinates, relative deltas, monitor-local, window-local, or last_screenshot pixel coordinates."
+        description = "Move the mouse cursor. Supports global coordinates, relative deltas, monitor-local, window-local, last_screenshot pixel coordinates, and background=true (posts directly to target window without moving the real cursor)."
     )]
     async fn move_mouse(
         &self,
         Parameters(params): Parameters<MoveMouseParams>,
     ) -> Result<CallToolResult, McpError> {
         let server = self.clone();
-        let pos = tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
+            if params.background {
+                if params.relative {
+                    return Err(McpError::invalid_params(
+                        "relative=true cannot be combined with background=true",
+                        None,
+                    ));
+                }
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let space = server.resolve_space(
+                    params.space.as_deref(),
+                    params.monitor_id,
+                    params.window_id,
+                    params.app_query.as_deref(),
+                )?;
+                let res = background::move_mouse(window_id, params.x, params.y, space)
+                    .map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::to_value(res).unwrap_or_default());
+            }
             if params.relative {
-                return server
+                let pos = server
                     .input
                     .lock()
                     .map_err(poison_err)?
                     .move_mouse(params.x.round() as i32, params.y.round() as i32, true)
-                    .map_err(to_mcp_err);
+                    .map_err(to_mcp_err)?;
+                return Ok(serde_json::to_value(pos).unwrap_or_default());
             }
             let space = server.resolve_space(
                 params.space.as_deref(),
@@ -532,21 +609,22 @@ impl ComputerControlServer {
                 params.window_id,
                 params.app_query.as_deref(),
             )?;
-            server
+            let pos = server
                 .input
                 .lock()
                 .map_err(poison_err)?
                 .move_mouse_in_space(params.x, params.y, space)
-                .map_err(to_mcp_err)
+                .map_err(to_mcp_err)?;
+            Ok(serde_json::to_value(pos).unwrap_or_default())
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&pos)
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Click, press, or release a mouse button. If (x, y) are provided, moves the cursor there first (supports space='global'|'monitor'|'window'|'last_screenshot')."
+        description = "Click, press, or release a mouse button. If (x, y) are provided, moves there first (supports space='global'|'monitor'|'window'|'last_screenshot' and background=true to click a window without moving the real cursor or stealing focus)."
     )]
     async fn click(
         &self,
@@ -557,7 +635,32 @@ impl ComputerControlServer {
         let count = params.count.unwrap_or(1);
         let server = self.clone();
 
-        let pos = tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
+            if params.background {
+                let (Some(x), Some(y)) = (params.x, params.y) else {
+                    return Err(McpError::invalid_params(
+                        "x and y are required when background=true",
+                        None,
+                    ));
+                };
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let space = server.resolve_space(
+                    params.space.as_deref(),
+                    params.monitor_id,
+                    params.window_id,
+                    params.app_query.as_deref(),
+                )?;
+                let res = background::click(window_id, x, y, space, button, action, count)
+                    .map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::json!({
+                    "background": res,
+                    "button": button,
+                    "action": action,
+                    "count": count,
+                }));
+            }
+
             let space = if params.x.is_some() || params.y.is_some() {
                 let (Some(x), Some(y)) = (params.x, params.y) else {
                     return Err(McpError::invalid_params(
@@ -586,21 +689,22 @@ impl ComputerControlServer {
                     guard.mouse_button(button, action).map_err(to_mcp_err)?;
                 }
             }
-            guard.cursor_position().map_err(to_mcp_err)
+            let pos = guard.cursor_position().map_err(to_mcp_err)?;
+            Ok(serde_json::json!({
+                "cursor": pos,
+                "button": button,
+                "action": action,
+                "count": count,
+            }))
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&serde_json::json!({
-            "cursor": pos,
-            "button": button,
-            "action": action,
-            "count": count,
-        }))
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Smoothly drag the mouse from (from_x, from_y) to (to_x, to_y) while holding a mouse button."
+        description = "Smoothly drag the mouse from (from_x, from_y) to (to_x, to_y) while holding a mouse button (supports background=true)."
     )]
     async fn drag(
         &self,
@@ -610,38 +714,53 @@ impl ComputerControlServer {
         let steps = params.steps.unwrap_or(15);
         let server = self.clone();
 
-        let pos = tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
             let space = server.resolve_space(
                 params.space.as_deref(),
                 params.monitor_id,
                 params.window_id,
                 params.app_query.as_deref(),
             )?;
+            if params.background {
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let res = background::drag(
+                    window_id,
+                    (params.from_x, params.from_y),
+                    (params.to_x, params.to_y),
+                    space,
+                    button,
+                    steps,
+                )
+                .map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::to_value(res).unwrap_or_default());
+            }
             let from =
                 crate::resolve_coords(params.from_x, params.from_y, space).map_err(to_mcp_err)?;
             let to = crate::resolve_coords(params.to_x, params.to_y, space).map_err(to_mcp_err)?;
-            server
+            let pos = server
                 .input
                 .lock()
                 .map_err(poison_err)?
                 .drag(from, to, button, steps)
-                .map_err(to_mcp_err)
+                .map_err(to_mcp_err)?;
+            Ok(serde_json::to_value(pos).unwrap_or_default())
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&pos)
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Scroll the mouse wheel vertically (delta_y: positive=down, negative=up) and/or horizontally (delta_x: positive=right, negative=left)."
+        description = "Scroll the mouse wheel vertically (delta_y: positive=down, negative=up) and/or horizontally (delta_x: positive=right, negative=left). Supports background=true."
     )]
     async fn scroll(
         &self,
         Parameters(params): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, McpError> {
         let server = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
             let target = if params.x.is_some() || params.y.is_some() {
                 let (Some(x), Some(y)) = (params.x, params.y) else {
                     return Err(McpError::invalid_params(
@@ -660,6 +779,19 @@ impl ComputerControlServer {
                 None
             };
 
+            if params.background {
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let res = background::scroll(window_id, target, params.delta_x, params.delta_y)
+                    .map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::json!({
+                    "scrolled": true,
+                    "delta_x": params.delta_x,
+                    "delta_y": params.delta_y,
+                    "background": res,
+                }));
+            }
+
             let mut guard = server.input.lock().map_err(poison_err)?;
             if let Some((x, y, space)) = target {
                 guard.move_mouse_in_space(x, y, space).map_err(to_mcp_err)?;
@@ -667,28 +799,37 @@ impl ComputerControlServer {
             guard
                 .scroll(params.delta_x, params.delta_y, params.smooth)
                 .map_err(to_mcp_err)?;
-            Ok::<_, McpError>(())
+            Ok(serde_json::json!({
+                "scrolled": true,
+                "delta_x": params.delta_x,
+                "delta_y": params.delta_y,
+            }))
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&serde_json::json!({
-            "scrolled": true,
-            "delta_x": params.delta_x,
-            "delta_y": params.delta_y,
-        }))
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Type a text string (supports Unicode). Optionally focuses a window first via window_id or app_query."
+        description = "Type a text string (supports Unicode). Optionally targets a window via window_id or app_query (set background=true to post directly without stealing focus)."
     )]
     async fn type_text(
         &self,
         Parameters(params): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, McpError> {
-        let input = Arc::clone(&self.input);
+        let server = self.clone();
         let len = params.text.chars().count();
-        tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
+            if params.background {
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let res = background::type_text(window_id, &params.text).map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::json!({
+                    "typed_chars": len,
+                    "background": res,
+                }));
+            }
             if let Some(id) = params.window_id {
                 screen::focus_window(id).map_err(to_mcp_err)?;
                 std::thread::sleep(Duration::from_millis(50));
@@ -697,62 +838,103 @@ impl ComputerControlServer {
                 screen::focus_window(win.id).map_err(to_mcp_err)?;
                 std::thread::sleep(Duration::from_millis(50));
             }
-            input
+            server
+                .input
                 .lock()
                 .map_err(poison_err)?
                 .type_text(&params.text)
-                .map_err(to_mcp_err)
+                .map_err(to_mcp_err)?;
+            Ok(serde_json::json!({ "typed_chars": len }))
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&serde_json::json!({ "typed_chars": len }))
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Press, release, or click a single key by name (e.g. 'enter', 'tab', 'escape', 'f5', 'up', 'a')."
+        description = "Press, release, or click a single key by name (e.g. 'enter', 'tab', 'escape', 'f5', 'up', 'a'). Supports background=true with window_id/app_query."
     )]
     async fn press_key(
         &self,
         Parameters(params): Parameters<PressKeyParams>,
     ) -> Result<CallToolResult, McpError> {
         let direction = parse_direction(params.direction.as_deref())?;
-        let input = Arc::clone(&self.input);
+        let server = self.clone();
         let key_name = params.key.clone();
-        tokio::task::spawn_blocking(move || {
-            input
+        let payload = tokio::task::spawn_blocking(move || {
+            if params.background {
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let res = background::key(window_id, &key_name, direction).map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::json!({
+                    "key": key_name,
+                    "direction": direction,
+                    "background": res,
+                }));
+            }
+            if let Some(id) = params.window_id {
+                screen::focus_window(id).map_err(to_mcp_err)?;
+                std::thread::sleep(Duration::from_millis(50));
+            } else if let Some(ref query) = params.app_query {
+                let win = screen::find_window(query).map_err(to_mcp_err)?;
+                screen::focus_window(win.id).map_err(to_mcp_err)?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            server
+                .input
                 .lock()
                 .map_err(poison_err)?
                 .key(&key_name, direction)
-                .map_err(to_mcp_err)
+                .map_err(to_mcp_err)?;
+            Ok(serde_json::json!({ "key": key_name, "direction": direction }))
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&serde_json::json!({ "key": params.key, "direction": direction }))
+        json_result(&payload)
     }
 
     #[tool(
-        description = "Execute a keyboard shortcut such as ['ctrl', 'c'], ['alt', 'tab'], or ['ctrl', 'shift', 'p']."
+        description = "Execute a keyboard shortcut such as ['ctrl', 'c'], ['alt', 'tab'], or ['ctrl', 'shift', 'p']. Supports background=true with window_id/app_query."
     )]
     async fn hotkey(
         &self,
         Parameters(params): Parameters<HotkeyParams>,
     ) -> Result<CallToolResult, McpError> {
-        let input = Arc::clone(&self.input);
+        let server = self.clone();
         let keys = params.keys.clone();
-        tokio::task::spawn_blocking(move || {
+        let payload = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-            input
+            if params.background {
+                let window_id = server
+                    .resolve_background_window_id(params.window_id, params.app_query.as_deref())?;
+                let res = background::hotkey(window_id, &refs).map_err(to_mcp_err)?;
+                return Ok::<_, McpError>(serde_json::json!({
+                    "hotkey": keys,
+                    "background": res,
+                }));
+            }
+            if let Some(id) = params.window_id {
+                screen::focus_window(id).map_err(to_mcp_err)?;
+                std::thread::sleep(Duration::from_millis(50));
+            } else if let Some(ref query) = params.app_query {
+                let win = screen::find_window(query).map_err(to_mcp_err)?;
+                screen::focus_window(win.id).map_err(to_mcp_err)?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            server
+                .input
                 .lock()
                 .map_err(poison_err)?
                 .hotkey(&refs)
-                .map_err(to_mcp_err)
+                .map_err(to_mcp_err)?;
+            Ok(serde_json::json!({ "hotkey": keys }))
         })
         .await
         .map_err(join_err)??;
 
-        json_result(&serde_json::json!({ "hotkey": params.keys }))
+        json_result(&payload)
     }
 
     #[tool(

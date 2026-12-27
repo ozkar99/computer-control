@@ -67,26 +67,37 @@ coordinates reliably.
 ### Mouse
 All positioned mouse commands accept negative coordinates directly and support
 `--space global|monitor|window|last-screenshot` (or shorthand `--monitor <id>`,
-`--window <id>`, `--app <query>`):
-- `computer-control move <x> <y> [--rel] [--space ...]`
-- `computer-control click [<x> <y>] [--button left|right|middle|back|forward] [--action click|press|release] [--count <n>] [--space ...]`
-- `computer-control drag <from_x> <from_y> <to_x> <to_y> [--button ...] [--steps 15] [--space ...]`
-- `computer-control scroll [--dx <n>] [--dy <n>] [--smooth] [<x> <y>] [--space ...]`
+`--window <id>`, `--app <query>`), plus `--background` (`--bg`) on Windows to
+post events directly to a target window without moving the real cursor or
+stealing foreground focus:
+- `computer-control move <x> <y> [--rel] [--background] [--space ...]`
+- `computer-control click [<x> <y>] [--button left|right|middle|back|forward] [--action click|press|release] [--count <n>] [--background] [--space ...]`
+- `computer-control drag <from_x> <from_y> <to_x> <to_y> [--button ...] [--steps 15] [--background] [--space ...]`
+- `computer-control scroll [--dx <n>] [--dy <n>] [--smooth] [<x> <y>] [--background] [--space ...]`
   (positive `--dy` scrolls down; positive `--dx` scrolls right).
 
 ### Keyboard & Timing
-- `computer-control type "<text>" [--window <id> | --app "<query>"]` — enter
-  Unicode text (optionally focusing the target window first).
-- `computer-control key <name> [--direction click|press|release]` — named keys:
-  `enter`, `tab`, `space`, `esc`, `backspace`, `delete`, `home`, `end`,
-  `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `ctrl`, `shift`, `alt`,
-  `meta`/`win`/`cmd`, `f1`..`f20`, media keys, or any single character.
-- `computer-control hotkey ctrl+c` or `computer-control hotkey ctrl shift p`
+- `computer-control type "<text>" [--window <id> | --app "<query>"] [--background]` —
+  enter Unicode text (focuses the target window unless `--background` is set).
+- `computer-control key <name> [--direction click|press|release] [--window <id> | --app "<query>"] [--background]` —
+  named keys: `enter`, `tab`, `space`, `esc`, `backspace`, `delete`, `home`,
+  `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `ctrl`, `shift`,
+  `alt`, `meta`/`win`/`cmd`, `f1`..`f20`, media keys, or any single character.
+- `computer-control hotkey ctrl+c [--window <id> | --app "<query>"] [--background]`
+  or `computer-control hotkey ctrl shift p`
 - `computer-control wait <ms>` — pause up to `30000` ms while UI settles.
 
 ## Pitfalls & Best Practices
 
-- **Focus before typing or hotkeys:** Pass `--app` / `--window` to `type`, or
+- **Background window input (`--background` / `--bg`):** Use `--background` when
+  the user is actively using their mouse/keyboard (e.g. gaming) and you want to
+  click, scroll, or type into another window without moving the real cursor or
+  stealing focus. Pair `screenshot --app <name>` with
+  `click <x> <y> --space last-screenshot --background` and
+  `type "..." --app <name> --background`. Note that apps querying global
+  hardware key state (`GetAsyncKeyState`) may ignore background modifier
+  hotkeys or focus-gated web editors.
+- **Focus before typing or hotkeys (foreground mode):** Pass `--app` / `--window` to `type`, or
   call `focus` before `hotkey` / `key`, so keystrokes never land in the wrong
   application.
 - **Minimized windows cannot be screenshotted:** Call `focus` first, `wait 200`,

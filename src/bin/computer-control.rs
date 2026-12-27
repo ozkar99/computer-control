@@ -7,7 +7,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use computer_control::{
     CaptureTarget, CoordSpace, Desktop, Error, ImageFormat, KeyDirection, MouseButton, Rect,
-    Result, ScreenshotOptions, resolve_coords, screen,
+    Result, ScreenshotOptions, background, resolve_coords, screen,
 };
 use serde::{Deserialize, Serialize};
 
@@ -207,6 +207,10 @@ enum Command {
         #[arg(short, long)]
         rel: bool,
 
+        /// Send directly to target window without moving the real cursor or stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
+
         #[command(flatten)]
         space: SpaceArgs,
     },
@@ -233,6 +237,10 @@ enum Command {
         #[arg(short, long, default_value_t = 1)]
         count: u8,
 
+        /// Send directly to target window without moving the real cursor or stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
+
         #[command(flatten)]
         space: SpaceArgs,
     },
@@ -255,6 +263,10 @@ enum Command {
         /// Number of interpolation steps
         #[arg(long, default_value_t = 15)]
         steps: u32,
+
+        /// Send directly to target window without moving the real cursor or stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
 
         #[command(flatten)]
         space: SpaceArgs,
@@ -282,6 +294,10 @@ enum Command {
         #[arg(allow_hyphen_values = true)]
         y: Option<f64>,
 
+        /// Send directly to target window without moving the real cursor or stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
+
         #[command(flatten)]
         space: SpaceArgs,
     },
@@ -291,13 +307,17 @@ enum Command {
         /// Text string to enter
         text: String,
 
-        /// Focus this window ID before typing
+        /// Target window ID (focuses window unless --background is set)
         #[arg(long, conflicts_with = "app")]
         window: Option<u32>,
 
-        /// Focus a window matching this app name or title before typing
+        /// Target window matching this app name or title (focuses window unless --background is set)
         #[arg(long, conflicts_with = "window")]
         app: Option<String>,
+
+        /// Post text directly to the target window without stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
     },
 
     /// Press, release, or click a single named key (e.g. enter, tab, f5, a)
@@ -308,6 +328,18 @@ enum Command {
         /// Direction: click, press, or release
         #[arg(short, long, value_enum, default_value_t = CliDirection::Click)]
         direction: CliDirection,
+
+        /// Target window ID (focuses window unless --background is set)
+        #[arg(long, conflicts_with = "app")]
+        window: Option<u32>,
+
+        /// Target window matching this app name or title (focuses window unless --background is set)
+        #[arg(long, conflicts_with = "window")]
+        app: Option<String>,
+
+        /// Post key directly to the target window without stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
     },
 
     /// Execute a keyboard shortcut (e.g. `hotkey ctrl c` or `hotkey ctrl+shift+p`)
@@ -315,6 +347,18 @@ enum Command {
         /// Keys to press together (space-separated or '+'-separated)
         #[arg(required = true)]
         keys: Vec<String>,
+
+        /// Target window ID (focuses window unless --background is set)
+        #[arg(long, conflicts_with = "app")]
+        window: Option<u32>,
+
+        /// Target window matching this app name or title (focuses window unless --background is set)
+        #[arg(long, conflicts_with = "window")]
+        app: Option<String>,
+
+        /// Post hotkey directly to the target window without stealing focus (Windows)
+        #[arg(long, alias = "bg")]
+        background: bool,
     },
 
     /// Pause for `ms` milliseconds (clamped to 30000 ms)
@@ -329,6 +373,8 @@ struct LastScreenshotState {
     source_bounds: Rect,
     image_width: u32,
     image_height: u32,
+    #[serde(default)]
+    window_id: Option<u32>,
 }
 
 fn state_file_path() -> PathBuf {
@@ -353,6 +399,14 @@ fn load_last_screenshot() -> Result<LastScreenshotState> {
 }
 
 fn resolve_cli_space(args: &SpaceArgs) -> Result<CoordSpace> {
+    if matches!(args.space, CliSpace::LastScreenshot) {
+        let state = load_last_screenshot()?;
+        return Ok(CoordSpace::Screenshot {
+            source_bounds: state.source_bounds,
+            image_width: state.image_width,
+            image_height: state.image_height,
+        });
+    }
     if let Some(id) = args.monitor {
         return Ok(CoordSpace::Monitor { id });
     }
@@ -372,15 +426,31 @@ fn resolve_cli_space(args: &SpaceArgs) -> Result<CoordSpace> {
         CliSpace::Window => Err(Error::InvalidArgument(
             "--window <ID> or --app <QUERY> is required when using --space window".into(),
         )),
-        CliSpace::LastScreenshot => {
-            let state = load_last_screenshot()?;
-            Ok(CoordSpace::Screenshot {
-                source_bounds: state.source_bounds,
-                image_width: state.image_width,
-                image_height: state.image_height,
-            })
-        }
+        CliSpace::LastScreenshot => unreachable!(),
     }
+}
+
+fn resolve_background_window_id(
+    window: Option<u32>,
+    app: Option<&str>,
+    allow_last_screenshot: bool,
+) -> Result<u32> {
+    if let Some(id) = window {
+        return Ok(id);
+    }
+    if let Some(query) = app {
+        return Ok(screen::find_window(query)?.id);
+    }
+    if allow_last_screenshot
+        && let Ok(state) = load_last_screenshot()
+        && let Some(id) = state.window_id
+    {
+        return Ok(id);
+    }
+    Err(Error::InvalidArgument(
+        "--background requires --window <ID>, --app <QUERY>, or a preceding window screenshot"
+            .into(),
+    ))
 }
 
 fn parse_region(spec: &str) -> Result<Rect> {
@@ -610,10 +680,15 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             let shot = screen::capture(target, &options)?;
+            let captured_window_id = match target {
+                CaptureTarget::Window { id } => Some(id),
+                _ => None,
+            };
             save_last_screenshot(LastScreenshotState {
                 source_bounds: shot.source_bounds,
                 image_width: shot.width,
                 image_height: shot.height,
+                window_id: captured_window_id,
             });
 
             let saved_path = if let Some(path) = output {
@@ -688,18 +763,50 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Command::Move { x, y, rel, space } => {
-            let mut desktop = Desktop::new()?;
-            let pos = if rel {
-                desktop.move_mouse(x.round() as i32, y.round() as i32, true)?
-            } else {
+        Command::Move {
+            x,
+            y,
+            rel,
+            background: bg,
+            space,
+        } => {
+            if bg {
+                if rel {
+                    return Err(Error::InvalidArgument(
+                        "--rel cannot be combined with --background".into(),
+                    ));
+                }
+                let window_id = resolve_background_window_id(
+                    space.window,
+                    space.app.as_deref(),
+                    matches!(space.space, CliSpace::LastScreenshot),
+                )?;
                 let coord_space = resolve_cli_space(&space)?;
-                desktop.move_mouse_in_space(x, y, coord_space)?
-            };
-            if cli.json {
-                print_json(&pos)?;
+                let res = background::move_mouse(window_id, x, y, coord_space)?;
+                if cli.json {
+                    print_json(&res)?;
+                } else {
+                    println!(
+                        "Background move on window {} (hwnd={}, client=({}, {}))",
+                        res.window_id,
+                        res.target_hwnd,
+                        res.client_x.unwrap_or(0),
+                        res.client_y.unwrap_or(0)
+                    );
+                }
             } else {
-                println!("Moved cursor to ({}, {})", pos.x, pos.y);
+                let mut desktop = Desktop::new()?;
+                let pos = if rel {
+                    desktop.move_mouse(x.round() as i32, y.round() as i32, true)?
+                } else {
+                    let coord_space = resolve_cli_space(&space)?;
+                    desktop.move_mouse_in_space(x, y, coord_space)?
+                };
+                if cli.json {
+                    print_json(&pos)?;
+                } else {
+                    println!("Moved cursor to ({}, {})", pos.x, pos.y);
+                }
             }
         }
 
@@ -709,39 +816,70 @@ fn run(cli: Cli) -> Result<()> {
             button,
             action,
             count,
+            background: bg,
             space,
         } => {
-            let mut desktop = Desktop::new()?;
             let button: MouseButton = button.into();
             let action: KeyDirection = action.into();
 
-            if x.is_some() || y.is_some() {
+            if bg {
                 let (Some(x), Some(y)) = (x, y) else {
                     return Err(Error::InvalidArgument(
-                        "both x and y must be provided together".into(),
+                        "x and y coordinates are required with --background".into(),
                     ));
                 };
+                let window_id = resolve_background_window_id(
+                    space.window,
+                    space.app.as_deref(),
+                    matches!(space.space, CliSpace::LastScreenshot),
+                )?;
                 let coord_space = resolve_cli_space(&space)?;
-                desktop.move_mouse_in_space(x, y, coord_space)?;
-            }
-
-            match action {
-                KeyDirection::Click => desktop.input_mut().click(button, count)?,
-                KeyDirection::Press | KeyDirection::Release => {
-                    desktop.mouse_button(button, action)?;
+                let res = background::click(window_id, x, y, coord_space, button, action, count)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "background": res,
+                        "button": button,
+                        "action": action,
+                        "count": count,
+                    }))?;
+                } else {
+                    println!(
+                        "Background {action:?} {button:?} (x{count}) on window {} (client=({}, {}))",
+                        res.window_id,
+                        res.client_x.unwrap_or(0),
+                        res.client_y.unwrap_or(0)
+                    );
                 }
-            }
-
-            let pos = desktop.cursor_position()?;
-            if cli.json {
-                print_json(&serde_json::json!({
-                    "cursor": pos,
-                    "button": button,
-                    "action": action,
-                    "count": count,
-                }))?;
             } else {
-                println!("{action:?} {button:?} (x{count}) at ({}, {})", pos.x, pos.y);
+                let mut desktop = Desktop::new()?;
+                if x.is_some() || y.is_some() {
+                    let (Some(x), Some(y)) = (x, y) else {
+                        return Err(Error::InvalidArgument(
+                            "both x and y must be provided together".into(),
+                        ));
+                    };
+                    let coord_space = resolve_cli_space(&space)?;
+                    desktop.move_mouse_in_space(x, y, coord_space)?;
+                }
+
+                match action {
+                    KeyDirection::Click => desktop.input_mut().click(button, count)?,
+                    KeyDirection::Press | KeyDirection::Release => {
+                        desktop.mouse_button(button, action)?;
+                    }
+                }
+
+                let pos = desktop.cursor_position()?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "cursor": pos,
+                        "button": button,
+                        "action": action,
+                        "count": count,
+                    }))?;
+                } else {
+                    println!("{action:?} {button:?} (x{count}) at ({}, {})", pos.x, pos.y);
+                }
             }
         }
 
@@ -752,17 +890,45 @@ fn run(cli: Cli) -> Result<()> {
             to_y,
             button,
             steps,
+            background: bg,
             space,
         } => {
-            let mut desktop = Desktop::new()?;
-            let coord_space = resolve_cli_space(&space)?;
-            let from = resolve_coords(from_x, from_y, coord_space)?;
-            let to = resolve_coords(to_x, to_y, coord_space)?;
-            let pos = desktop.drag(from, to, button.into(), steps)?;
-            if cli.json {
-                print_json(&pos)?;
+            if bg {
+                let window_id = resolve_background_window_id(
+                    space.window,
+                    space.app.as_deref(),
+                    matches!(space.space, CliSpace::LastScreenshot),
+                )?;
+                let coord_space = resolve_cli_space(&space)?;
+                let res = background::drag(
+                    window_id,
+                    (from_x, from_y),
+                    (to_x, to_y),
+                    coord_space,
+                    button.into(),
+                    steps,
+                )?;
+                if cli.json {
+                    print_json(&res)?;
+                } else {
+                    println!(
+                        "Background drag on window {} ended at client=({}, {})",
+                        res.window_id,
+                        res.client_x.unwrap_or(0),
+                        res.client_y.unwrap_or(0)
+                    );
+                }
             } else {
-                println!("Dragged ({}, {}) -> ({}, {})", from.0, from.1, pos.x, pos.y);
+                let mut desktop = Desktop::new()?;
+                let coord_space = resolve_cli_space(&space)?;
+                let from = resolve_coords(from_x, from_y, coord_space)?;
+                let to = resolve_coords(to_x, to_y, coord_space)?;
+                let pos = desktop.drag(from, to, button.into(), steps)?;
+                if cli.json {
+                    print_json(&pos)?;
+                } else {
+                    println!("Dragged ({}, {}) -> ({}, {})", from.0, from.1, pos.x, pos.y);
+                }
             }
         }
 
@@ -772,70 +938,186 @@ fn run(cli: Cli) -> Result<()> {
             smooth,
             x,
             y,
+            background: bg,
             space,
         } => {
-            let mut desktop = Desktop::new()?;
-            if x.is_some() || y.is_some() {
-                let (Some(x), Some(y)) = (x, y) else {
-                    return Err(Error::InvalidArgument(
-                        "both x and y must be provided together".into(),
-                    ));
+            if bg {
+                let window_id = resolve_background_window_id(
+                    space.window,
+                    space.app.as_deref(),
+                    matches!(space.space, CliSpace::LastScreenshot),
+                )?;
+                let position = if x.is_some() || y.is_some() {
+                    let (Some(x), Some(y)) = (x, y) else {
+                        return Err(Error::InvalidArgument(
+                            "both x and y must be provided together".into(),
+                        ));
+                    };
+                    Some((x, y, resolve_cli_space(&space)?))
+                } else {
+                    None
                 };
-                let coord_space = resolve_cli_space(&space)?;
-                desktop.move_mouse_in_space(x, y, coord_space)?;
-            }
-            desktop.scroll(dx, dy, smooth)?;
-            if cli.json {
-                print_json(&serde_json::json!({
-                    "scrolled": true,
-                    "dx": dx,
-                    "dy": dy,
-                    "smooth": smooth,
-                }))?;
+                let res = background::scroll(window_id, position, dx, dy)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "scrolled": true,
+                        "dx": dx,
+                        "dy": dy,
+                        "background": res,
+                    }))?;
+                } else {
+                    println!(
+                        "Background scrolled dx={dx} dy={dy} on window {}",
+                        res.window_id
+                    );
+                }
             } else {
-                println!("Scrolled dx={dx} dy={dy}");
+                let mut desktop = Desktop::new()?;
+                if x.is_some() || y.is_some() {
+                    let (Some(x), Some(y)) = (x, y) else {
+                        return Err(Error::InvalidArgument(
+                            "both x and y must be provided together".into(),
+                        ));
+                    };
+                    let coord_space = resolve_cli_space(&space)?;
+                    desktop.move_mouse_in_space(x, y, coord_space)?;
+                }
+                desktop.scroll(dx, dy, smooth)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "scrolled": true,
+                        "dx": dx,
+                        "dy": dy,
+                        "smooth": smooth,
+                    }))?;
+                } else {
+                    println!("Scrolled dx={dx} dy={dy}");
+                }
             }
         }
 
-        Command::Type { text, window, app } => {
-            let mut desktop = Desktop::new()?;
-            if let Some(id) = window {
-                screen::focus_window(id)?;
-                thread::sleep(Duration::from_millis(50));
-            } else if let Some(ref query) = app {
-                let win = screen::find_window(query)?;
-                screen::focus_window(win.id)?;
-                thread::sleep(Duration::from_millis(50));
-            }
-            desktop.type_text(&text)?;
+        Command::Type {
+            text,
+            window,
+            app,
+            background: bg,
+        } => {
             let chars = text.chars().count();
-            if cli.json {
-                print_json(&serde_json::json!({ "typed_chars": chars }))?;
+            if bg {
+                let window_id = resolve_background_window_id(window, app.as_deref(), true)?;
+                let res = background::type_text(window_id, &text)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "typed_chars": chars,
+                        "background": res,
+                    }))?;
+                } else {
+                    println!(
+                        "Background typed {chars} character(s) to window {} (hwnd={})",
+                        res.window_id, res.target_hwnd
+                    );
+                }
             } else {
-                println!("Typed {chars} character(s)");
+                let mut desktop = Desktop::new()?;
+                if let Some(id) = window {
+                    screen::focus_window(id)?;
+                    thread::sleep(Duration::from_millis(50));
+                } else if let Some(ref query) = app {
+                    let win = screen::find_window(query)?;
+                    screen::focus_window(win.id)?;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                desktop.type_text(&text)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "typed_chars": chars }))?;
+                } else {
+                    println!("Typed {chars} character(s)");
+                }
             }
         }
 
-        Command::Key { key, direction } => {
-            let mut desktop = Desktop::new()?;
+        Command::Key {
+            key,
+            direction,
+            window,
+            app,
+            background: bg,
+        } => {
             let dir: KeyDirection = direction.into();
-            desktop.key(&key, dir)?;
-            if cli.json {
-                print_json(&serde_json::json!({ "key": key, "direction": dir }))?;
+            if bg {
+                let window_id = resolve_background_window_id(window, app.as_deref(), true)?;
+                let res = background::key(window_id, &key, dir)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "key": key,
+                        "direction": dir,
+                        "background": res,
+                    }))?;
+                } else {
+                    println!(
+                        "Background {dir:?} key '{key}' to window {} (hwnd={})",
+                        res.window_id, res.target_hwnd
+                    );
+                }
             } else {
-                println!("{dir:?} key '{key}'");
+                let mut desktop = Desktop::new()?;
+                if let Some(id) = window {
+                    screen::focus_window(id)?;
+                    thread::sleep(Duration::from_millis(50));
+                } else if let Some(ref query) = app {
+                    let win = screen::find_window(query)?;
+                    screen::focus_window(win.id)?;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                desktop.key(&key, dir)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "key": key, "direction": dir }))?;
+                } else {
+                    println!("{dir:?} key '{key}'");
+                }
             }
         }
 
-        Command::Hotkey { keys } => {
-            let mut desktop = Desktop::new()?;
+        Command::Hotkey {
+            keys,
+            window,
+            app,
+            background: bg,
+        } => {
             let expanded = expand_hotkey_args(&keys);
             let refs: Vec<&str> = expanded.iter().map(String::as_str).collect();
-            desktop.hotkey(&refs)?;
-            if cli.json {
-                print_json(&serde_json::json!({ "hotkey": expanded }))?;
+            if bg {
+                let window_id = resolve_background_window_id(window, app.as_deref(), true)?;
+                let res = background::hotkey(window_id, &refs)?;
+                if cli.json {
+                    print_json(&serde_json::json!({
+                        "hotkey": expanded,
+                        "background": res,
+                    }))?;
+                } else {
+                    println!(
+                        "Background hotkey {} to window {} (hwnd={})",
+                        expanded.join("+"),
+                        res.window_id,
+                        res.target_hwnd
+                    );
+                }
             } else {
-                println!("Triggered hotkey: {}", expanded.join("+"));
+                let mut desktop = Desktop::new()?;
+                if let Some(id) = window {
+                    screen::focus_window(id)?;
+                    thread::sleep(Duration::from_millis(50));
+                } else if let Some(ref query) = app {
+                    let win = screen::find_window(query)?;
+                    screen::focus_window(win.id)?;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                desktop.hotkey(&refs)?;
+                if cli.json {
+                    print_json(&serde_json::json!({ "hotkey": expanded }))?;
+                } else {
+                    println!("Triggered hotkey: {}", expanded.join("+"));
+                }
             }
         }
 
@@ -866,6 +1148,58 @@ fn main() -> ExitCode {
                 eprintln!("error: {err}");
             }
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_background_click_and_type() {
+        let click_cli = Cli::try_parse_from([
+            "computer-control",
+            "click",
+            "540",
+            "678",
+            "--space",
+            "last-screenshot",
+            "--background",
+        ])
+        .expect("background click should parse");
+        match click_cli.command {
+            Command::Click {
+                x, y, background, ..
+            } => {
+                assert_eq!(x, Some(540.0));
+                assert_eq!(y, Some(678.0));
+                assert!(background);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let type_cli = Cli::try_parse_from([
+            "computer-control",
+            "type",
+            "hello",
+            "--app",
+            "Notepad",
+            "--bg",
+        ])
+        .expect("background type with --bg alias should parse");
+        match type_cli.command {
+            Command::Type {
+                text,
+                app,
+                background,
+                ..
+            } => {
+                assert_eq!(text, "hello");
+                assert_eq!(app.as_deref(), Some("Notepad"));
+                assert!(background);
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

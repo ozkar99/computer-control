@@ -1,6 +1,7 @@
 use crate::{
-    CaptureTarget, CoordSpace, CursorPosition, InputController, KeyDirection, MonitorInfo,
-    MouseButton, Rect, Result, Screenshot, ScreenshotOptions, WindowInfo, screen,
+    BackgroundInputResult, CaptureTarget, CoordSpace, CursorPosition, InputController,
+    KeyDirection, MonitorInfo, MouseButton, Rect, Result, Screenshot, ScreenshotOptions,
+    WindowInfo, background, screen,
 };
 
 /// High-level facade combining multi-monitor screen/window capture with
@@ -136,5 +137,87 @@ impl Desktop {
     /// Triggers a keyboard shortcut such as `&["ctrl", "c"]`.
     pub fn hotkey(&mut self, keys: &[&str]) -> Result<()> {
         self.input.hotkey(keys)
+    }
+
+    /// Posts a background mouse move directly to `window_id` without moving
+    /// the physical cursor or stealing focus.
+    pub fn background_move_mouse(
+        &self,
+        window_id: u32,
+        x: f64,
+        y: f64,
+        space: CoordSpace,
+    ) -> Result<BackgroundInputResult> {
+        background::move_mouse(window_id, x, y, space)
+    }
+
+    /// Posts a background mouse click/press/release directly to `window_id`
+    /// without moving the physical cursor or stealing focus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn background_click(
+        &self,
+        window_id: u32,
+        x: f64,
+        y: f64,
+        space: CoordSpace,
+        button: MouseButton,
+        direction: KeyDirection,
+        count: u8,
+    ) -> Result<BackgroundInputResult> {
+        background::click(window_id, x, y, space, button, direction, count)
+    }
+
+    /// Posts a smooth background mouse drag directly to `window_id` without
+    /// moving the physical cursor or stealing focus.
+    pub fn background_drag(
+        &self,
+        window_id: u32,
+        from: (f64, f64),
+        to: (f64, f64),
+        space: CoordSpace,
+        button: MouseButton,
+        steps: u32,
+    ) -> Result<BackgroundInputResult> {
+        background::drag(window_id, from, to, space, button, steps)
+    }
+
+    /// Posts background scroll wheel events directly to `window_id` without
+    /// moving the physical cursor or stealing focus.
+    pub fn background_scroll(
+        &self,
+        window_id: u32,
+        position: Option<(f64, f64, CoordSpace)>,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> Result<BackgroundInputResult> {
+        background::scroll(window_id, position, delta_x, delta_y)
+    }
+
+    /// Posts Unicode text directly to `window_id` without stealing focus.
+    pub fn background_type_text(
+        &self,
+        window_id: u32,
+        text: &str,
+    ) -> Result<BackgroundInputResult> {
+        background::type_text(window_id, text)
+    }
+
+    /// Posts a single named key directly to `window_id` without stealing focus.
+    pub fn background_key(
+        &self,
+        window_id: u32,
+        key_name: &str,
+        direction: KeyDirection,
+    ) -> Result<BackgroundInputResult> {
+        background::key(window_id, key_name, direction)
+    }
+
+    /// Posts a key combination directly to `window_id` without stealing focus.
+    pub fn background_hotkey(
+        &self,
+        window_id: u32,
+        keys: &[&str],
+    ) -> Result<BackgroundInputResult> {
+        background::hotkey(window_id, keys)
     }
 }

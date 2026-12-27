@@ -4,6 +4,7 @@
 //! bandwidth-aware screen, monitor, region, and application window capture
 //! (`xcap`).
 
+pub mod background;
 mod desktop;
 mod error;
 mod input;
@@ -14,6 +15,7 @@ mod types;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 
+pub use background::BackgroundInputResult;
 pub use desktop::Desktop;
 pub use error::{Error, Result};
 pub use input::{InputController, resolve_coords};

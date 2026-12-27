@@ -13,12 +13,12 @@ wgc = ["xcap/wgc"]
 
 [dependencies]
 base64 = "0.22"
-enigo = { git = "https://github.com/ozkar99/enigo", branch = "feat/multi-monitor-support", features = ["serde"] }
+enigo = { git = "https://github.com/ozkar99/enigo", branch = "main", features = ["serde"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-xcap = { git = "https://github.com/ozkar99/xcap", branch = "feat/multi-monitor-support", features = ["image"] }
+xcap = { git = "https://github.com/ozkar99/xcap", branch = "master", features = ["image"] }
 
 # Optional CLI dependencies
 clap = { version = "4", features = ["derive"], optional = true }
